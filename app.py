@@ -55,11 +55,16 @@ if uploaded_file is not None:
                 try:
                     res = train_model(df, target_col=target_column)
                     st.success(f"Model trained successfully ({res.get('task_type', 'Model')})")
-                    st.write(
-                        f"**Metrics** ({res['n_splits']}-fold cross-validation, "
-                        f"{res['n_samples']} rows, mean ± std across folds):",
-                        {name: f"{score['mean']:.4f} ± {score['std']:.4f}"
-                         for name, score in res['metrics'].items()}
+                    st.write('**Metrics**')
+                    metrics_table = pd.DataFrame({
+                        'Metric': list(res['metrics'].keys()),
+                        'Mean': [score['mean'] for score in res['metrics'].values()],
+                        'Std. dev. across folds': [score['std'] for score in res['metrics'].values()],
+                    })
+                    st.table(metrics_table.style.format({'Mean': '{:.4f}', 'Std. dev. across folds': '{:.4f}'}))
+                    st.caption(
+                        f"{res['n_splits']}-fold cross-validation on {res['n_samples']} rows. "
+                        f"Each metric is the mean across folds; the last column is the spread between them."
                     )
 
                     # SHAP values come from each fold's held-out rows only
