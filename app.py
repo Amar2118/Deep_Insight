@@ -2,7 +2,8 @@ import streamlit as st
 import numpy as np
 import pandas as pd
 
-from deepinsight.nlp_hypothesis import suggest_hypotheses_from_df
+from deepinsight.hypotheses import suggest_hypotheses_from_df
+from deepinsight.data_ingest import load_dataset
 from deepinsight.eda import summary_stats, corr_heatmap_png
 from deepinsight.modeling import train_model
 
@@ -15,7 +16,7 @@ uploaded_file = st.sidebar.file_uploader('Upload your CSV file', type=['csv'])
 
 if uploaded_file is not None:
     try:
-        df = pd.read_csv(uploaded_file)
+        df = load_dataset(uploaded_file)
         st.sidebar.success('File loaded successfully!')
         st.sidebar.write(f"**Shape:** {df.shape[0]} rows, {df.shape[1]} columns")
 
@@ -41,8 +42,8 @@ if uploaded_file is not None:
         else:
             st.info("Not enough numeric columns to generate a correlation heatmap.")
 
-        # 3. NLP Hypothesis
-        st.header('3. NLP Hypothesis (rule-based stub)')
+        # 3. Hypotheses (fixed rules, no NLP)
+        st.header('3. Hypotheses (rule-based)')
         hyps = suggest_hypotheses_from_df(df, target_col=target_column)
         for i, h in enumerate(hyps, 1):
             st.markdown(f"**H{i}.** {h}")
@@ -54,31 +55,22 @@ if uploaded_file is not None:
                 try:
                     res = train_model(df, target_col=target_column)
                     st.success(f"Model trained successfully ({res.get('task_type', 'Model')})")
-                    st.write('**Metrics:**', res['metrics'])
-                    
-                    # SHAP extraction logic
-                    shap_vals = res['shap_values']
-
-                    if hasattr(shap_vals, 'values'):
-                        shap_vals = shap_vals.values
-
-                    if isinstance(shap_vals, list):
-                        shap_vals = shap_vals[1] if len(shap_vals) > 1 else shap_vals[0]
-
-                    if isinstance(shap_vals, np.ndarray) and shap_vals.ndim == 3:
-                        shap_vals = shap_vals[:, :, 1]
-
-                    mean_abs_shap = np.abs(shap_vals).mean(axis=0)
-
-                    feature_names = (
-                        res['X_test'].columns 
-                        if isinstance(res['X_test'], pd.DataFrame) 
-                        else [f"Feature {i}" for i in range(len(mean_abs_shap))]
+                    st.write(
+                        f"**Metrics** ({res['n_splits']}-fold cross-validation, "
+                        f"{res['n_samples']} rows, mean ± std across folds):",
+                        {name: f"{score['mean']:.4f} ± {score['std']:.4f}"
+                         for name, score in res['metrics'].items()}
                     )
 
-                    feat_imp = sorted(zip(feature_names, mean_abs_shap), key=lambda x: x[1], reverse=True)
-                    
-                    st.write('**Top features by mean |SHAP|:**')
+                    # SHAP values come from each fold's held-out rows only
+                    mean_abs_shap = np.abs(res['shap_values']).mean(axis=0)
+                    feat_imp = sorted(
+                        zip(res['feature_names'], mean_abs_shap),
+                        key=lambda x: x[1],
+                        reverse=True
+                    )
+
+                    st.write('**Top features by mean |SHAP| (held-out rows):**')
                     st.table(pd.DataFrame(feat_imp[:10], columns=['Feature', 'Mean |SHAP|']))
                 except Exception as e:
                     st.error(f"Training failed: {e}")
@@ -87,4 +79,3 @@ if uploaded_file is not None:
         st.sidebar.error(f"Error reading CSV: {e}")
 else:
     st.info("👈 Please upload a CSV file in the sidebar to start analyzing.")
-    

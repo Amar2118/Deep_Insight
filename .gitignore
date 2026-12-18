@@ -8,6 +8,11 @@ env/
 # Python cache
 __pycache__/
 *.py[cod]
+.pytest_cache/
+
+# Trained model artifacts
+*.joblib
+*.pkl
 
 # IDE files
 .vscode/

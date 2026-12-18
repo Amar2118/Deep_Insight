@@ -3,8 +3,7 @@ numpy
 scikit-learn
 matplotlib
 seaborn
-plotly
 streamlit
 shap
-nltk
 joblib
+pytest

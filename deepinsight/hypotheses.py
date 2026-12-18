@@ -1,11 +1,20 @@
+"""Rule-based hypotheses about a table.
+
+These are fixed thresholds written out as sentences, not NLP and not a model:
+three rules look at group means, Pearson correlation and skewness. Nothing here
+is learned from data or from text.
+"""
+
 import pandas as pd
 import numpy as np
 
 
 def suggest_hypotheses_from_df(df: pd.DataFrame, target_col: str = None, n: int = 5) -> list[str]:
-    """Dynamically generates natural language hypotheses from any tabular dataset
+    """Writes up to `n` plain-English hypotheses from three fixed rules.
 
-    based on correlations, feature group differences, and data distributions.
+    The rules are: a group mean difference above 10% for a two-value target,
+    a Pearson correlation of |r| >= 0.4 between numeric columns, and skewness
+    beyond +/-1.5. No statistical test is performed.
     """
     hypotheses = []
     
