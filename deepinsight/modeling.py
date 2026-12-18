@@ -1,8 +1,11 @@
-"""RandomForest fitting, 5-fold cross-validated metrics and SHAP explanations.
+"""RandomForest fitting, nested hyperparameter tuning, cross-validated metrics
+and SHAP explanations.
 
-The model is always a default RandomForest: nothing is tuned and no artifact is
-written to disk. Metrics are the mean and spread across cross-validation folds,
-and SHAP values are computed only on held-out rows.
+The model is a RandomForest whose hyperparameters are tuned by a small
+RandomizedSearchCV run *inside* each cross-validation fold, so every reported
+metric is still measured on rows the search never saw. The search's own score
+is reported separately and is not the model's performance. SHAP values are
+computed only on held-out rows and no artifact is written to disk.
 """
 
 import numpy as np
@@ -16,11 +19,21 @@ from sklearn.metrics import (
     r2_score,
     roc_auc_score,
 )
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import (
+    KFold,
+    RandomizedSearchCV,
+    StratifiedKFold,
+    train_test_split,
+)
 from sklearn.preprocessing import LabelEncoder
 
 N_SPLITS = 5
 RANDOM_STATE = 42
+
+# The search sees at most this many rows from each training fold. A setting
+# that wins on 1,000 rows almost always wins on 50,000, and this keeps the
+# cost of a single fit from growing with the upload.
+SEARCH_SAMPLE_ROWS = 1_000
 
 _CATEGORICAL_DTYPES = ('object', 'category', 'bool', 'string')
 
@@ -66,6 +79,102 @@ def _resolve_n_splits(is_classification: bool, y: pd.Series, requested: int) -> 
     return n_splits
 
 
+def _search_space(is_classification: bool) -> dict:
+    """A small grid: four settings that matter most for a forest on tabular data.
+
+    Each extra value is another forest fit per inner fold, so the grid stays
+    short on purpose. `max_features=None` means "all features".
+    """
+    return {
+        'n_estimators': [60, 120, 200],
+        'max_depth': [None, 6, 12, 24],
+        'min_samples_leaf': [1, 2, 4, 8],
+        'max_features': ['sqrt', 'log2', None] if is_classification else ['sqrt', 0.5, None],
+    }
+
+
+def _search_plan(n_rows: int) -> tuple:
+    """How many candidates and inner folds the search gets for a table this size.
+
+    The search runs once per outer fold, so its cost is roughly
+    `n_splits * n_iter * inner_folds` forest fits. Fits get dearer as the table
+    grows, so the candidate count drops as rows go up: the whole Train click
+    has to stay responsive in a Streamlit app, and a wider search buys very
+    little on a big file. Small tables are nearly free to search, so they get
+    the most candidates.
+    """
+    if n_rows <= 2_000:
+        return 8, 3
+    if n_rows <= 10_000:
+        return 4, 3
+    return 3, 2
+
+
+def _search_scoring(is_classification: bool) -> str:
+    """The metric the search maximises, chosen to match how the model is judged."""
+    return 'f1_weighted' if is_classification else 'neg_root_mean_squared_error'
+
+
+def _sample_for_search(X: pd.DataFrame, y: pd.Series, is_classification: bool,
+                       random_state: int) -> tuple:
+    """Cap the rows the search sees, keeping the class mix when stratifying is safe."""
+    if len(X) <= SEARCH_SAMPLE_ROWS:
+        return X, y
+    stratify = None
+    if is_classification and int(y.value_counts().min()) >= 2:
+        stratify = y
+    X_sample, _, y_sample, _ = train_test_split(
+        X, y,
+        train_size=SEARCH_SAMPLE_ROWS,
+        stratify=stratify,
+        random_state=random_state,
+    )
+    return X_sample, y_sample
+
+
+def _tune(X_train: pd.DataFrame, y_train: pd.Series, is_classification: bool,
+          random_state: int, n_iter: int, inner_folds: int) -> tuple:
+    """Search the grid on this fold's training rows only.
+
+    Returns the fitted model (built with the winning settings on the *full*
+    training fold), the winning parameters, and the search's own score. That
+    score is the inner cross-validation mean on the training rows; it is not
+    the model's performance and is never reported as such.
+    """
+    X_sample, y_sample = _sample_for_search(
+        X_train, y_train, is_classification, random_state
+    )
+    inner_folds = _resolve_n_splits(is_classification, y_sample, inner_folds)
+
+    search = RandomizedSearchCV(
+        estimator=_new_model(is_classification, random_state),
+        param_distributions=_search_space(is_classification),
+        n_iter=n_iter,
+        scoring=_search_scoring(is_classification),
+        cv=inner_folds,
+        n_jobs=-1,
+        random_state=random_state,
+        refit=False,
+    )
+    search.fit(X_sample, y_sample)
+
+    best_params = dict(search.best_params_)
+    model = _new_model(is_classification, random_state).set_params(**best_params)
+    model.fit(X_train, y_train)
+    return model, best_params, float(search.best_score_)
+
+
+def _most_common_params(fold_params: list) -> dict:
+    """The settings most folds chose, so one odd fold cannot define the model."""
+    keys = sorted(fold_params[0])
+    tally = {}
+    for params in fold_params:
+        key = tuple(params[name] for name in keys)
+        tally[key] = tally.get(key, 0) + 1
+    winner = max(tally.items(), key=lambda item: item[1])[0]
+    return dict(zip(keys, winner))
+
+
 def _normalise_shap(shap_values, n_features: int) -> np.ndarray:
     """Reduce whatever shap returns to a 2-D (rows, features) array.
 
@@ -103,12 +212,13 @@ def train_model(
     n_splits: int = N_SPLITS,
     random_state: int = RANDOM_STATE,
 ) -> dict:
-    """Cross-validate a RandomForest on the uploaded data and explain it with SHAP.
+    """Tune, cross-validate and explain a RandomForest on the uploaded data.
 
-    Every reported metric is the mean and standard deviation across
-    `n_splits` folds (fewer when the data is too small to support 5). SHAP
-    values are collected from each fold's held-out rows, so no explained row
-    was seen during training.
+    Hyperparameters are searched inside each fold: the search sees only that
+    fold's training rows, and the fold's held-out rows are predicted by the
+    winning model, so every reported metric is still an honest held-out
+    estimate. SHAP values are collected from each fold's held-out rows, so no
+    explained row was seen during training.
     """
     if df is None or df.empty:
         raise ValueError('Provided dataset is empty.')
@@ -153,7 +263,7 @@ def train_model(
     if X.shape[1] == 0:
         raise ValueError('No valid feature columns found for training.')
 
-    # 4. Cross-validate
+    # 4. Cross-validate, tuning inside each fold
     n_splits = _resolve_n_splits(is_classification, y, n_splits)
     if is_classification:
         splitter = StratifiedKFold(
@@ -164,15 +274,22 @@ def train_model(
         splitter = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
         folds = splitter.split(X)
 
+    n_iter, inner_folds = _search_plan(len(y))
     fold_scores = {}
+    fold_params = []
+    search_scores = []
     shap_blocks = []
 
     for train_idx, test_idx in folds:
         X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
         y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
 
-        model = _new_model(is_classification, random_state)
-        model.fit(X_train, y_train)
+        model, best_params, search_score = _tune(
+            X_train, y_train, is_classification, random_state, n_iter, inner_folds
+        )
+        fold_params.append(best_params)
+        search_scores.append(search_score)
+
         preds = model.predict(X_test)
 
         if is_classification:
@@ -215,8 +332,10 @@ def train_model(
 
     metrics = {name: _summarise(scores) for name, scores in fold_scores.items()}
 
-    # 6. A model over the whole dataset, for reuse. Never written to disk.
-    final_model = _new_model(is_classification, random_state)
+    # 6. A model over the whole dataset, using the settings most folds chose.
+    # Never written to disk.
+    best_params = _most_common_params(fold_params)
+    final_model = _new_model(is_classification, random_state).set_params(**best_params)
     final_model.fit(X, y)
 
     return {
@@ -229,4 +348,13 @@ def train_model(
         'n_splits': n_splits,
         'n_samples': int(len(y)),
         'label_encoder': label_encoder,
+        'best_params': best_params,
+        'fold_params': fold_params,
+        'search': {
+            'metric': _search_scoring(is_classification),
+            'score': _summarise(search_scores),
+            'n_iter': int(n_iter),
+            'inner_folds': int(inner_folds),
+            'sample_rows': int(SEARCH_SAMPLE_ROWS),
+        },
     }

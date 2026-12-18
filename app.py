@@ -67,6 +67,20 @@ if uploaded_file is not None:
                         f"Each metric is the mean across folds; the last column is the spread between them."
                     )
 
+                    # Tuning detail: the parameters each fold's search chose, and
+                    # the search's own score, which is not the model's performance.
+                    tuning = res['search']
+                    params_text = ', '.join(
+                        f"{name}={value}" for name, value in res['best_params'].items()
+                    )
+                    st.caption(
+                        f"Tuned with RandomizedSearchCV inside each fold: {tuning['n_iter']} candidates x "
+                        f"{tuning['inner_folds']} inner folds, on up to {tuning['sample_rows']:,} rows per fold. "
+                        f"Chosen parameters: {params_text}. "
+                        f"Search score {tuning['score']['mean']:.4f} +/- {tuning['score']['std']:.4f} "
+                        f"({tuning['metric']}, inner folds only - a tuning score, not the model's performance)."
+                    )
+
                     # SHAP values come from each fold's held-out rows only
                     mean_abs_shap = np.abs(res['shap_values']).mean(axis=0)
                     feat_imp = sorted(
